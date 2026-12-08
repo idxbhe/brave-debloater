@@ -1,5 +1,5 @@
 # Brave DeBloater
-version = "1.0.0"
+version = "1.2.0"
 author = "Brave DeBloater"
 description = "Toggle Brave browser bloatware/feature policies via the Windows registry"
 license = "MIT"
