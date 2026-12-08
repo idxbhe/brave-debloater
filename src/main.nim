@@ -31,6 +31,10 @@ const
 
   IDC_STATIC = -1
 
+  # Controls of the modal confirmation pop-up (see confirm()).
+  IDC_CONFIRM_YES = 2001
+  IDC_CONFIRM_NO  = 2002
+
   # Layout: derive everything from one margin so left/right padding match.
   Margin   = 12
   ClientW  = 900
@@ -52,7 +56,24 @@ var
   ghTemplate: HWND
   ghHint: HWND
   ghFont: HFONT
+  gHeaderFont: HFONT
   gLoaded = false
+  # Group model: maps each policy row to its group, plus the group titles in
+  # display order. Group headers carry a master checkbox (see drawGroupHeader).
+  gGroupOfItem: seq[int]
+  gGroupNames: seq[string]
+  gGroupCount = 0
+  # Unsaved-changes tracking: set on any user edit, cleared by refreshAll.
+  gDirty = false
+  gSuppressDirty = false
+  # Set by WM_LBUTTONDBLCLK so the second WM_LBUTTONUP does not toggle twice.
+  gSkipNextUp = false
+  # Modal confirmation pop-up state (see confirm()).
+  gConfirmFont: HFONT
+  gConfirmNoBtn: HWND
+  gConfirmResult = false
+  gConfirmDone = false
+  gConfirmClassReady = false
 
 # ---------------------------------------------------------------------------
 # Small helpers
@@ -107,8 +128,194 @@ proc messageInfo(text: string, caption = "Brave DeBloater") =
 proc messageError(text: string, caption = "Brave DeBloater") =
   discard MessageBoxW(gHwnd, text, caption, MB_OK or MB_ICONERROR)
 
+# ---------------------------------------------------------------------------
+# Modal yes/no confirmation pop-up
+#
+# MessageBoxW is not used because an MB_YESNO box has a dead close (X) button
+# and its buttons cannot be centred. This pop-up is owned by the main window,
+# centred on it, answers "No" for both X and Esc, and runs its own message
+# loop with the main window disabled so it stays modal.
+# ---------------------------------------------------------------------------
+
+proc closeConfirm(hwnd: HWND, answer: bool) =
+  gConfirmResult = answer
+  gConfirmDone = true
+  if gHwnd != 0:
+    EnableWindow(gHwnd, TRUE)
+    SetActiveWindow(gHwnd)
+  if IsWindow(hwnd) != 0:
+    DestroyWindow(hwnd)
+  if gHwnd != 0 and IsWindow(gHwnd) != 0:
+    discard SetForegroundWindow(gHwnd)
+
+proc confirmWndProc(hwnd: HWND, msg: UINT, wParam: WPARAM,
+    lParam: LPARAM): LRESULT {.stdcall.} =
+  case msg
+  of WM_COMMAND:
+    case int(wParam) and 0xFFFF
+    of IDC_CONFIRM_YES:
+      closeConfirm(hwnd, true)
+      return 0
+    of IDC_CONFIRM_NO, IDCANCEL:
+      closeConfirm(hwnd, false)
+      return 0
+    else: discard
+  of WM_CLOSE:
+    # The title-bar X answers No, exactly like Esc.
+    closeConfirm(hwnd, false)
+    return 0
+  of WM_KEYDOWN:
+    if wParam == VK_ESCAPE:
+      closeConfirm(hwnd, false)
+      return 0
+  of WM_ERASEBKGND:
+    var rc: RECT
+    discard GetClientRect(hwnd, addr rc)
+    discard FillRect(cast[HDC](wParam), addr rc,
+      GetSysColorBrush(COLOR_BTNFACE))
+    return 1
+  of WM_CTLCOLORSTATIC:
+    let dc = cast[HDC](wParam)
+    discard SetBkMode(dc, TRANSPARENT)
+    discard SetTextColor(dc, GetSysColor(COLOR_BTNTEXT))
+    return cast[LRESULT](GetSysColorBrush(COLOR_BTNFACE))
+  else:
+    return DefWindowProcW(hwnd, msg, wParam, lParam)
+  return 0
+
+proc confirmFont(): HFONT =
+  ## Message-style font shared by the pop-up controls.
+  if gConfirmFont == 0:
+    gConfirmFont = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+      CLEARTYPE_QUALITY, DEFAULT_PITCH or FF_SWISS, "Segoe UI")
+    if gConfirmFont == 0:
+      gConfirmFont = cast[HFONT](GetStockObject(DEFAULT_GUI_FONT))
+  result = gConfirmFont
+
+proc ensureConfirmClass() =
+  if gConfirmClassReady:
+    return
+  var wc: WNDCLASSEXW
+  wc.cbSize = int32(sizeof(WNDCLASSEXW))
+  wc.lpfnWndProc = confirmWndProc
+  wc.hInstance = gInstance
+  wc.hCursor = LoadCursorW(0, IDC_ARROW)
+  wc.hbrBackground = cast[HBRUSH](0)
+  wc.lpszClassName = "BraveDeBloaterConfirm"
+  if RegisterClassExW(addr wc) != 0:
+    gConfirmClassReady = true
+
+proc measureTextHeight(hdc: HDC, s: string, width: int32): int32 =
+  var rc = RECT(left: 0, top: 0, right: width, bottom: 0)
+  let w = +$s
+  discard DrawTextW(hdc, &w, -1, addr rc,
+    DT_CALCRECT or DT_WORDBREAK or DT_CENTER)
+  result = rc.bottom - rc.top
+
 proc confirm(text: string, caption = "Brave DeBloater"): bool =
-  result = MessageBoxW(gHwnd, text, caption, MB_YESNO or MB_ICONQUESTION) == IDYES
+  ensureConfirmClass()
+  if not gConfirmClassReady or gHwnd == 0:
+    result = MessageBoxW(gHwnd, text, caption,
+      MB_YESNO or MB_ICONQUESTION) == IDYES
+    return
+
+  const
+    Pad = 18          # inner padding, also the gap above the buttons
+    BtnW = 92         # Yes/No button width
+    BtnH = 28
+    BtnGap = 12
+    BoxW = 400        # client width of the pop-up
+
+  # Wrap the text like a label would, then size the window around it.
+  let body = text.replace("\r\n", "\n").replace("\n", "\r\n")
+  let font = confirmFont()
+  let screen = GetDC(0)
+  let oldFont = SelectObject(screen, font)
+  let textH = max(20i32, measureTextHeight(screen, body, int32(BoxW - 2 * Pad)))
+  discard SelectObject(screen, oldFont)
+  discard ReleaseDC(0, screen)
+
+  let clientW = int32(BoxW)
+  let clientH = int32(Pad) + textH + int32(Pad) + BtnH + int32(Pad)
+
+  let style = DWORD(WS_POPUP or WS_CAPTION or WS_SYSMENU)
+  let exStyle = DWORD(WS_EX_DLGMODALFRAME)
+  var wr = RECT(left: 0, top: 0, right: clientW, bottom: clientH)
+  discard AdjustWindowRectEx(addr wr, style, 0, exStyle)
+  let winW = wr.right - wr.left
+  let winH = wr.bottom - wr.top
+
+  # Centre on the main window.
+  var pr: RECT
+  discard GetWindowRect(gHwnd, addr pr)
+  let x = pr.left + (pr.right - pr.left - winW) div 2
+  let y = pr.top + (pr.bottom - pr.top - winH) div 2
+
+  var wcap = +$caption
+  let h = CreateWindowExW(exStyle, "BraveDeBloaterConfirm", &wcap, style,
+    x, y, winW, winH, gHwnd, 0, gInstance, nil)
+  if h == 0:
+    return false
+
+  var wbody = +$body
+  let label = CreateWindowExW(0, "STATIC", &wbody,
+    WS_CHILD or WS_VISIBLE or SS_CENTER,
+    int32(Pad), int32(Pad), int32(BoxW) - 2 * int32(Pad), textH,
+    h, cast[HMENU](IDC_STATIC), gInstance, nil)
+  discard SendMessageW(label, WM_SETFONT, cast[WPARAM](font), 1)
+
+  # Buttons are centred horizontally as a group.
+  let btnY = int32(Pad) + textH + int32(Pad)
+  let groupW = 2 * BtnW + int32(BtnGap)
+  let btnX = (clientW - groupW) div 2
+  let yes = CreateWindowExW(0, "BUTTON", "Yes",
+    WS_CHILD or WS_VISIBLE or WS_TABSTOP or BS_PUSHBUTTON,
+    btnX, btnY, BtnW, BtnH, h, cast[HMENU](IDC_CONFIRM_YES), gInstance, nil)
+  gConfirmNoBtn = CreateWindowExW(0, "BUTTON", "No",
+    WS_CHILD or WS_VISIBLE or WS_TABSTOP or BS_DEFPUSHBUTTON,
+    btnX + BtnW + int32(BtnGap), btnY, BtnW, BtnH,
+    h, cast[HMENU](IDC_CONFIRM_NO), gInstance, nil)
+  for b in [yes, gConfirmNoBtn]:
+    discard SendMessageW(b, WM_SETFONT, cast[WPARAM](font), 1)
+
+  gConfirmResult = false
+  gConfirmDone = false
+  EnableWindow(gHwnd, FALSE)
+  discard ShowWindow(h, SW_SHOW)
+  discard UpdateWindow(h)
+  discard SetActiveWindow(h)
+  if gConfirmNoBtn != 0:
+    discard SetFocus(gConfirmNoBtn)
+
+  var msg: MSG
+  while not gConfirmDone:
+    let r = GetMessageW(addr msg, 0, 0, 0)
+    if r <= 0:
+      if r == 0:
+        PostQuitMessage(int32(msg.wParam))
+      break
+    if IsDialogMessageW(h, addr msg) == 0:
+      discard TranslateMessage(addr msg)
+      discard DispatchMessageW(addr msg)
+
+  if IsWindow(h) != 0:
+    DestroyWindow(h)
+  result = gConfirmResult
+
+proc markDirty() =
+  ## Flag that the UI holds changes the registry does not have yet.
+  if not gSuppressDirty:
+    gDirty = true
+
+when defined(bdDebug):
+  proc dbg(s: string) =
+    var f: File
+    if open(f, "K:\\Projects\\brave-debloater\\_dbg.txt", fmAppend):
+      f.writeLine s
+      f.close()
+else:
+  template dbg(s: string) = discard
 
 # ---------------------------------------------------------------------------
 # ListView setup
@@ -126,7 +333,10 @@ proc addGroup(lv: HWND, index: int, header: string) =
   var grp: LVGROUP
   grp.cbSize = int32(sizeof(LVGROUP))
   grp.mask = LVGF_HEADER or LVGF_GROUPID
-  grp.pszHeader = header
+  # `string` -> LPWSTR converters take the address of a temporary, so keep the
+  # wide buffer alive on the stack until the message has been sent.
+  var w = +$header
+  grp.pszHeader = &w
   grp.iGroupId = int32(index)
   discard ListView_InsertGroup(lv, int32(index), addr grp)
 
@@ -165,6 +375,149 @@ proc fillTooltip(pszText: LPWSTR, cchTextMax: int32, s: string) =
   dest[n] = WCHAR(0)
 
 # ---------------------------------------------------------------------------
+# Group master checkboxes (owner-drawn group headers)
+# ---------------------------------------------------------------------------
+
+proc groupStats(groupId: int): tuple[checked, total: int] =
+  for i, g in gGroupOfItem:
+    if g == groupId:
+      inc result.total
+      if isChecked(ghList, i):
+        inc result.checked
+
+proc groupAllChecked(groupId: int): bool =
+  let s = groupStats(groupId)
+  result = s.total > 0 and s.checked == s.total
+
+proc setGroupChecked(groupId: int, checked: bool) =
+  var changed = false
+  for i, g in gGroupOfItem:
+    if g == groupId and isChecked(ghList, i) != checked:
+      setCheck(ghList, i, checked)
+      changed = true
+  if changed:
+    markDirty()
+  InvalidateRect(ghList, nil, TRUE)
+
+proc groupIdFromRect(rc: RECT): int =
+  ## Resolve which group header is being painted from the rectangle the
+  ## ListView reports for it (group-header passes carry dwItemSpec = 0).
+  result = -1
+  for gid in 0 ..< gGroupCount:
+    var hr: RECT
+    if ListView_GetGroupRect(ghList, int32(gid), LVGGR_HEADER, addr hr) != 0:
+      if hr.left == rc.left and hr.top == rc.top and hr.bottom == rc.bottom:
+        return gid
+  # Fallback for small offsets: match on the vertical band instead.
+  for gid in 0 ..< gGroupCount:
+    var hr: RECT
+    if ListView_GetGroupRect(ghList, int32(gid), LVGGR_HEADER, addr hr) != 0:
+      if rc.top >= hr.top - 2 and rc.top < hr.bottom:
+        return gid
+
+proc paintGroupHeader(dc: LPNMLVCUSTOMDRAW, groupId: int) =
+  ## Paint the checkbox + title of one group header.
+  if groupId < 0 or groupId >= gGroupCount or groupId >= gGroupNames.len:
+    return
+  var rc: RECT
+  if ListView_GetGroupRect(ghList, int32(groupId), LVGGR_HEADER, addr rc) == 0:
+    return
+  let hdc = dc.nmcd.hdc
+  var bg = rc
+  discard FillRect(hdc, addr bg, GetSysColorBrush(COLOR_BTNFACE))
+  discard SetBkMode(hdc, TRANSPARENT)
+  discard SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT))
+
+  # A 1px separator under the header band makes it read as a group header.
+  var sep = rc
+  sep.top = rc.bottom - 1
+  discard FillRect(hdc, addr sep, GetSysColorBrush(COLOR_BTNSHADOW))
+
+  # 14px checkbox, vertically centred in the header.
+  const Box = 14
+  let boxTop = rc.top + max(0, (rc.bottom - rc.top - Box) div 2)
+  var box = RECT(left: rc.left + 4, top: boxTop, right: rc.left + 4 + Box,
+    bottom: boxTop + Box)
+  var flags: UINT = DFCS_BUTTONCHECK
+  if groupAllChecked(groupId):
+    flags = flags or DFCS_CHECKED
+  discard DrawFrameControl(hdc, addr box, DFC_BUTTON, flags)
+
+  let old = SelectObject(hdc, gHeaderFont)
+  var textRc = rc
+  textRc.left = box.right + 6
+  textRc.right = rc.right - 6
+  textRc.bottom = rc.bottom - 1   # keep text off the separator line
+  discard DrawTextW(hdc, +$gGroupNames[groupId], -1, addr textRc,
+    DT_LEFT or DT_VCENTER or DT_SINGLELINE or DT_END_ELLIPSIS)
+  discard SetBkMode(hdc, OPAQUE)
+  discard SelectObject(hdc, old)
+
+proc drawGroupHeader(dc: LPNMLVCUSTOMDRAW): LRESULT =
+  ## Paint group headers instead of the default look.
+  let rc = dc.nmcd.rc
+  let groupId = groupIdFromRect(rc)
+  if groupId >= 0:
+    paintGroupHeader(dc, groupId)
+    result = CDRF_SKIPDEFAULT
+    return
+  # The reported rectangle did not identify a single header (it can be the
+  # whole group band), so repaint every header it touches.
+  var painted = 0
+  for gid in 0 ..< gGroupCount:
+    var hr: RECT
+    if ListView_GetGroupRect(ghList, int32(gid), LVGGR_HEADER, addr hr) != 0:
+      if hr.bottom > rc.top and hr.top < rc.bottom:
+        paintGroupHeader(dc, gid)
+        inc painted
+  dbg("hdr fallback painted=" & $painted)
+  result = CDRF_DODEFAULT
+
+proc clearSelection() =
+  ## Drop any row highlight/focus so a header click never looks like a row
+  ## click. Runs on the next event-loop turn so it also beats whatever the
+  ## ListView decides on the button that started the click.
+  ListView_SetItemState(ghList, -1, 0,
+    UINT(LVIS_SELECTED or LVIS_FOCUSED))
+
+proc handleListClick(pt: POINT): bool =
+  ## Toggle a whole group when its header (checkbox or title) is clicked.
+  result = false
+  for gid in 0 ..< gGroupCount:
+    var rc: RECT
+    if ListView_GetGroupRect(ghList, int32(gid), LVGGR_HEADER, addr rc) != 0:
+      if pt.x >= rc.left and pt.x < rc.right and
+          pt.y >= rc.top and pt.y < rc.bottom:
+        dbg("  HIT " & $gid)
+        setGroupChecked(gid, not groupAllChecked(gid))
+        clearSelection()
+        return true
+
+proc listSubclass(hWnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM,
+    uIdSubclass: UINT_PTR, dwRefData: DWORD_PTR): LRESULT {.stdcall.} =
+  ## Catch clicks on the list so group headers can act as master checkboxes.
+  dbg("msg " & $msg)
+  # The button that STARTS the click is what makes the ListView select a row
+  # underneath the header. Intercept there and swallow it for header hits.
+  if msg == WM_LBUTTONDOWN or msg == WM_LBUTTONDBLCLK:
+    if msg == WM_LBUTTONDBLCLK:
+      # A double click toggles only once: swallow it entirely.
+      gSkipNextUp = true
+      return 0
+    var pt = POINT(x: int32(GET_X_LPARAM(lParam)),
+      y: int32(GET_Y_LPARAM(lParam)))
+    if handleListClick(pt):
+      gSkipNextUp = true
+      # Swallow so the ListView does not select/highlight a child row.
+      return 0
+    gSkipNextUp = false
+  elif msg == WM_LBUTTONUP:
+    if gSkipNextUp:
+      gSkipNextUp = false
+      return 0
+  result = DefSubclassProc(hWnd, msg, wParam, lParam)
+
+# ---------------------------------------------------------------------------
 # Data loading / refresh
 # ---------------------------------------------------------------------------
 
@@ -183,15 +536,22 @@ proc updateStatusLabel() =
 
 proc populateList() =
   ListView_DeleteAllItems(ghList)
-  var groupId = 0
+  # Deleting items does not delete their groups, so clear those too, otherwise
+  # every refresh would stack another set of headers.
+  ListView_RemoveAllGroups(ghList)
+  gGroupOfItem.setLen 0
+  gGroupNames.setLen 0
+  gGroupCount = 0
   var lastGroup = ""
   var index = 0
   for def in Policies:
     if def.group != lastGroup:
-      addGroup(ghList, groupId, def.group)
+      addGroup(ghList, gGroupCount, def.group)
+      gGroupNames.add def.group
       lastGroup = def.group
-      inc groupId
-    discard addItem(ghList, index, def.label, groupId - 1)
+      inc gGroupCount
+    discard addItem(ghList, index, def.label, gGroupCount - 1)
+    gGroupOfItem.add(gGroupCount - 1)
     setSubItem(ghList, index, 1, def.group)
     setSubItem(ghList, index, 2, def.valueName)
     setSubItem(ghList, index, 3, statusOf(gStore, def))
@@ -229,9 +589,14 @@ proc loadDnsControls() =
     setText(ghHint, Providers[cur].note)
 
 proc refreshAll() =
+  ## Rebuild the UI from the registry; counts as a clean, saved state.
+  gSuppressDirty = true
   populateList()
   loadDnsControls()
   updateStatusLabel()
+  gSuppressDirty = false
+  gDirty = false
+  InvalidateRect(ghList, nil, TRUE)
 
 # ---------------------------------------------------------------------------
 # Actions
@@ -273,12 +638,24 @@ proc revertAll() =
   messageInfo("Reverted " & $reverted & " policies and cleared Secure DNS settings.")
 
 proc checkAll() =
+  var changed = false
   for i in 0 ..< Policies.len:
-    setCheck(ghList, i, true)
+    if not isChecked(ghList, i):
+      setCheck(ghList, i, true)
+      changed = true
+  if changed:
+    markDirty()
+  InvalidateRect(ghList, nil, TRUE)
 
 proc clearAll() =
+  var changed = false
   for i in 0 ..< Policies.len:
-    setCheck(ghList, i, false)
+    if isChecked(ghList, i):
+      setCheck(ghList, i, false)
+      changed = true
+  if changed:
+    markDirty()
+  InvalidateRect(ghList, nil, TRUE)
 
 proc applyDns() =
   let modeIdx = comboCurSel(ghMode)
@@ -324,6 +701,12 @@ proc WndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
     of ID_BTN_CLEARALL: clearAll()
     of ID_DNS_APPLY: applyDns()
     of ID_DNS_REVERT: revertDns()
+    of ID_DNS_MODE:
+      if code == CBN_SELCHANGE:
+        markDirty()
+    of ID_DNS_TEMPLATE:
+      if code == EN_CHANGE:
+        markDirty()
     of ID_DNS_PROVIDER:
       if code == CBN_SELCHANGE:
         let idx = comboCurSel(ghProvider)
@@ -331,17 +714,50 @@ proc WndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
           if Providers[idx].templateUrl.len > 0:
             setText(ghTemplate, Providers[idx].templateUrl)
           setText(ghHint, Providers[idx].note)
+        markDirty()
     else: discard
     return 0
 
   of WM_NOTIFY:
     let nm = cast[LPNMHDR](lParam)
-    if nm != nil and nm.idFrom == ID_LIST and
-        int32(nm.code) == LVN_GETINFOTIPW:
-      let tip = cast[LPNMLVGETINFOTIPW](nm)
-      let i = tip.iItem
-      if i >= 0 and i < Policies.len:
-        fillTooltip(tip.pszText, tip.cchTextMax, Policies[i].description)
+    if nm != nil and nm.idFrom == ID_LIST:
+      let code = int32(nm.code)
+      if code == LVN_GETINFOTIPW:
+        let tip = cast[LPNMLVGETINFOTIPW](nm)
+        let i = tip.iItem
+        if i >= 0 and i < Policies.len:
+          fillTooltip(tip.pszText, tip.cchTextMax, Policies[i].description)
+      elif code == LVN_ITEMCHANGED:
+        # A check-state flip by the user marks the UI dirty.
+        if not gSuppressDirty:
+          let nv = cast[LPNMLISTVIEW](lParam)
+          if nv != nil and nv.iItem >= 0 and
+              (nv.uChanged and UINT(LVIF_STATE)) != 0 and
+              (nv.uNewState and UINT(LVIS_STATEIMAGEMASK)) !=
+                (nv.uOldState and UINT(LVIS_STATEIMAGEMASK)):
+            gDirty = true
+            # Keep the group's master checkbox in sync with its rows.
+            InvalidateRect(ghList, nil, FALSE)
+      elif code == NM_CUSTOMDRAW:
+        let dc = cast[LPNMLVCUSTOMDRAW](lParam)
+        if dc != nil:
+          dbg("cd stage=" & $dc.nmcd.dwDrawStage & " type=" & $dc.dwItemType &
+            " spec=" & $dc.nmcd.dwItemSpec & " rc=" & $dc.nmcd.rc.left & "," &
+            $dc.nmcd.rc.top & "," & $dc.nmcd.rc.right & "," & $dc.nmcd.rc.bottom)
+          let stage = int32(dc.nmcd.dwDrawStage)
+          if stage == CDDS_PREPAINT:
+            # Group headers arrive here (dwItemType = LVCDI_GROUP, dwItemSpec
+            # always 0); the group is resolved from the reported rectangle.
+            if dc.dwItemType == DWORD(LVCDI_GROUP):
+              return drawGroupHeader(dc)
+            return CDRF_NOTIFYITEMDRAW
+          elif stage == CDDS_ITEMPREPAINT:
+            # Data rows: default painting keeps the checkbox visuals.
+            return CDRF_DODEFAULT
+          else: discard
+      elif code == NM_CLICK:
+        # Handled by the ListView subclass (listSubclass) instead.
+        discard
     return 0
 
   of WM_CTLCOLORSTATIC:
@@ -353,6 +769,14 @@ proc WndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
   of WM_SETFOCUS:
     if ghList != 0:
       discard SetFocus(ghList)
+    return 0
+
+  of WM_CLOSE:
+    if gDirty:
+      if not confirm("You have unapplied changes.\n\nClose anyway and discard them?",
+          "Unsaved changes"):
+        return 0
+    DestroyWindow(hwnd)
     return 0
 
   of WM_DESTROY:
@@ -369,6 +793,12 @@ proc WndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
 proc buildUi(hwnd: HWND) =
   gHwnd = hwnd
   ghFont = cast[HFONT](GetStockObject(DEFAULT_GUI_FONT))
+  # Slightly larger, bold font for the group-header titles.
+  gHeaderFont = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
+    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+    CLEARTYPE_QUALITY, DEFAULT_PITCH or FF_DONTCARE, "Segoe UI")
+  if gHeaderFont == 0:
+    gHeaderFont = ghFont
 
   # --- status label ------------------------------------------------------
   ghStatus = createControl("STATIC", "", SS_LEFT,
@@ -388,6 +818,9 @@ proc buildUi(hwnd: HWND) =
     LVS_EX_CHECKBOXES or LVS_EX_FULLROWSELECT or LVS_EX_GRIDLINES or
     LVS_EX_DOUBLEBUFFER or LVS_EX_INFOTIP)
   ListView_EnableGroupView(ghList, 1)
+  # Let group headers act as master checkboxes (see listSubclass).
+  let sub = SetWindowSubclass(ghList, listSubclass, 1, 0)
+  dbg("subclass=" & $sub & " hwnd=" & $ghList)
   # Sum 815 fits within InnerW minus the client-edge border and the vertical
   # scrollbar, so the grid fills the view without a horizontal scrollbar.
   addColumn(ghList, 0, "Policy", 285)

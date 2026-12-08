@@ -14,3 +14,6 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+
+# Local debug log (written by -d:bdDebug builds)
+/_dbg.txt
